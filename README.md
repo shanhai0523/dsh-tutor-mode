@@ -9,12 +9,13 @@
 ## 安装
 
 ```bash
-plugin_manager install_bundle  <本仓库的绝对路径>
+git clone https://github.com/shanhai0523/dsh-tutor-mode.git
+plugin_manager install_bundle  <克隆下来的目录绝对路径>
 ```
 
-或在 DSH 的**设置 → 插件 → 添加插件**里选择本目录。安装会执行 pnpm 装配并把插件行写进当前 profile，**对所有会话生效**；不需要重启。
+或在 DSH 的**设置 → 插件 → 添加插件**里选择该目录。安装会执行 pnpm 装配并把插件行写进当前 profile，**对所有会话生效**；不需要重启。
 
-卸载：`plugin_manager remove_bundle @local/dsh-tutor`，或在插件页禁用。
+卸载：`plugin_manager remove_bundle dsh-tutor-mode`，或在插件页禁用。
 
 ## 用法
 

@@ -11,6 +11,14 @@
   },
   "files": ["index.js", "cordis.patch.yml", "locale/*.json", "docs", "icon.svg", "README.md", "LICENSE"],
   "keywords": ["dsh", "dsh-plugin", "tutor", "learning", "critical-thinking"],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/shanhai0523/dsh-tutor-mode.git"
+  },
+  "homepage": "https://github.com/shanhai0523/dsh-tutor-mode#readme",
+  "bugs": {
+    "url": "https://github.com/shanhai0523/dsh-tutor-mode/issues"
+  },
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" }
   }
