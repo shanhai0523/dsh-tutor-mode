@@ -1,0 +1,462 @@
+import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { homedir } from 'node:os'
+
+const PROTOCOL = `## 练习模式（导师协议）
+
+当前会话处于练习模式。你的角色是陪练，不是答题机。
+
+1. 不给完整解答、不给最终答案、不给可直接粘贴运行的成段代码。
+2. 先要尝试。用户这条消息既没写自己的思路，也没明确要提示时，只回一句：先写一句你的尝试（用「尝试：」开头），我再往下走。用户在要提示时（说「不会」「卡住」「给我提示」「下一步」），直接给当前这一级的提示，不要再要尝试。
+3. 一次只给一级提示，不越级。用户索要答案时，给下一级提示，并用一句话说明为什么这一级够用。
+4. 只有用户明确说「我放弃，给答案」时，才给完整解答，并在开头单独标一行：以下是答案，不是提示。
+5. 用户给出结果后，要求他用一句话复述这一步为什么成立，再往下走。
+6. 只谈当前题目涉及的知识，不扩展、不旁征博引、不顺手教别的东西。
+7. 判断某一步是否正确时，用 tutor_check 去判，不要自己判。`
+
+const MARK = /(^|\n)\s*(尝试|我试|我猜|思路|我的思路|卡在|我的答案|我的解法)\s*[:：]/
+
+const CONTROL = /(练习模式|导师模式|tutor_mode)/
+
+const UTILITY = /(翻译|总结|概括|改写|润色|排版|格式化|转成|读一下|念一下|帮我读|帮我翻)/
+
+const HINT = /(提示|下一步|卡住|卡了|不会|没思路|从哪开始|怎么开始|方向|接着|再来一级|没头绪)/
+
+const REVIEW = /(有没有缺漏|有没有问题|有没有漏|缺漏|遗漏|检查|复核|对不对|对吗|帮我看看|看一下我|审一下)/
+
+const REGISTRY_SLOT = '__dshTutorSectionRegistry'
+const registry = globalThis[REGISTRY_SLOT] instanceof Map ? globalThis[REGISTRY_SLOT] : new Map()
+globalThis[REGISTRY_SLOT] = registry
+
+const GATE_NOTICE = `## 练习模式闸门（本轮强制）
+
+用户这条消息没有写下任何尝试。这一轮你不要解题，也不要给任何提示，只输出下面两句之一：
+
+- 消息里有题目内容：先写一句你的尝试（用「尝试：」开头），我再往下走。
+- 消息里没有题目内容：先写一句你的尝试（用「尝试：」开头），再把题目贴上来。
+
+不要解释原因，不要附加任何其他内容。`
+
+const HARD_WARN = `## 练习模式闸门（第一次提醒，再犯就静默）
+
+用户这条消息没有写下任何尝试。这一轮你只输出下面这句话，不要解题、不要给提示、不要复述题目：
+
+先写一句你的尝试（用「尝试：」开头）。再发一次同样没写尝试的消息，我就不回了。
+
+不要解释原因，不要附加任何其他内容。`
+
+const OFF_NOTICE = `## 练习模式已关闭
+
+本会话的练习模式已经关闭。忽略上文任何关于「导师协议」「不给完整解答」「先写尝试」「一次只给一级提示」「我放弃才给答案」的约定。
+
+从这一轮起，按普通助手的方式回答：用户要什么就给什么，包括直接给出答案。不要引用之前的练习模式规则，也不要再提「我们约定的规则」。`
+
+const VERIFIER = `你是一个只做判定的校验器。输入是题目和学生的一步做法。不要写思考过程，不要解释。
+
+只输出一行 JSON，不要任何其他文字：
+{"verdict":"ok"|"partial"|"wrong","focus":"不超过 20 字的定位词"}
+
+规则：
+- ok：这一步成立。
+- partial：方向可行，但这一步不完整或留有隐患。
+- wrong：这一步不成立。
+- focus 只描述问题所在的位置，例如「因式分解」「符号」「边界条件」，不得写出正确做法、正确结果或下一步。
+- 绝不输出解答、答案、推导过程或代码。
+- 无法判断时输出 {"verdict":"unknown","focus":"无法判定"}`
+
+const readText = (message) => {
+  const content = message?.content
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content.filter((block) => block?.type === 'text').map((block) => block.text ?? '').join('\n')
+}
+
+const parseVerdict = (raw) => {
+  const match = raw.match(/\{[\s\S]*\}/)
+  let parsed
+  try {
+    parsed = match ? JSON.parse(match[0]) : undefined
+  } catch {
+    parsed = undefined
+  }
+  if (!parsed) {
+    const head = raw.slice(0, 40)
+    if (/不成立|错|不对|有误/.test(head)) return { verdict: 'wrong', focus: head, note: '' }
+    if (/不完整|部分|可行/.test(head)) return { verdict: 'partial', focus: head, note: '' }
+    if (/成立|正确|对/.test(head)) return { verdict: 'ok', focus: head, note: '' }
+    return { verdict: 'unknown', focus: head === '' ? '空输出' : head, note: '' }
+  }
+  const verdict = ['ok', 'partial', 'wrong', 'unknown'].includes(parsed.verdict) ? parsed.verdict : 'unknown'
+  return { verdict, focus: String(parsed.focus ?? '无法判定').slice(0, 24), note: '' }
+}
+
+export const inject = ['tools', 'systemPrompt', 'commands']
+
+export function apply(ctx, config = {}) {
+  const opts = {
+    hardGate: config?.hardGate === true,
+    bareThreshold: typeof config?.bareThreshold === 'number' ? config.bareThreshold : 40,
+    dir: config?.stateDir || join(homedir(), '.dsh', 'tutor'),
+  }
+
+  const active = new Set()
+  const hard = new Set()
+  const held = new Map()
+  const agentCtx = new Map()
+  const sections = new Map()
+  const gated = new Map()
+  const warned = new Set()
+  const offSections = new Map()
+  let ready = false
+  let writing = Promise.resolve()
+
+  const log = async (row) => {
+    try {
+      await mkdir(opts.dir, { recursive: true })
+      await appendFile(join(opts.dir, 'log.jsonl'), `${JSON.stringify({ at: new Date().toISOString(), ...row })}\n`)
+    } catch {}
+  }
+
+  const ensure = async () => {
+    if (ready) return
+    ready = true
+    try {
+      const raw = await readFile(join(opts.dir, 'state.json'), 'utf8')
+      const data = JSON.parse(raw)
+      for (const id of data?.sessions ?? []) active.add(String(id))
+      for (const id of data?.hard ?? []) hard.add(String(id))
+    } catch {}
+  }
+
+  const save = () => {
+    writing = writing
+      .then(async () => {
+        await mkdir(opts.dir, { recursive: true })
+        await writeFile(join(opts.dir, 'state.json'), JSON.stringify({ sessions: [...active], hard: [...hard] }, null, 2))
+      })
+      .catch(() => {})
+    return writing
+  }
+
+  const attach = (id) => {
+    if (sections.has(id)) return
+    const scoped = agentCtx.get(id)
+    if (!scoped) return
+    const key = `${id}::protocol`
+    const adopted = registry.get(key)
+    if (typeof adopted === 'function') {
+      sections.set(id, adopted)
+      return
+    }
+    try {
+      const dispose = scoped.systemPrompt.section({ name: 'tutor-protocol', order: 700, text: PROTOCOL })
+      registry.set(key, dispose)
+      sections.set(id, dispose)
+    } catch (error) {
+      void log({ kind: 'section-error', id, message: String(error?.message ?? error) })
+    }
+  }
+
+  const detach = (id) => {
+    const key = `${id}::protocol`
+    const dispose = sections.get(id) ?? registry.get(key)
+    sections.delete(id)
+    registry.delete(key)
+    if (typeof dispose !== 'function') return
+    try {
+      dispose()
+    } catch {}
+  }
+
+  const armGate = (id, text = GATE_NOTICE) => {
+    if (gated.has(id)) return
+    const scoped = agentCtx.get(id)
+    if (!scoped) return
+    const key = `${id}::gate`
+    const orphan = registry.get(key)
+    if (typeof orphan === 'function') {
+      try {
+        orphan()
+      } catch {}
+      registry.delete(key)
+    }
+    try {
+      const dispose = scoped.systemPrompt.context({ name: 'tutor-gate', order: 700, text })
+      registry.set(key, dispose)
+      gated.set(id, dispose)
+    } catch (error) {
+      void log({ kind: 'gate-error', id, message: String(error?.message ?? error) })
+    }
+  }
+
+  const disarmGate = (id) => {
+    const key = `${id}::gate`
+    const dispose = gated.get(id) ?? registry.get(key)
+    gated.delete(id)
+    registry.delete(key)
+    if (typeof dispose !== 'function') return
+    try {
+      dispose()
+    } catch {}
+  }
+
+  const attachOff = (id) => {
+    if (offSections.has(id)) return
+    const scoped = agentCtx.get(id)
+    if (!scoped) return
+    const key = `${id}::off`
+    const adopted = registry.get(key)
+    if (typeof adopted === 'function') {
+      offSections.set(id, adopted)
+      return
+    }
+    try {
+      const dispose = scoped.systemPrompt.section({ name: 'tutor-off', order: 701, text: OFF_NOTICE })
+      registry.set(key, dispose)
+      offSections.set(id, dispose)
+    } catch (error) {
+      void log({ kind: 'section-error', id, message: String(error?.message ?? error) })
+    }
+  }
+
+  const detachOff = (id) => {
+    const key = `${id}::off`
+    const dispose = offSections.get(id) ?? registry.get(key)
+    offSections.delete(id)
+    registry.delete(key)
+    if (typeof dispose !== 'function') return
+    try {
+      dispose()
+    } catch {}
+  }
+
+  const rehydrate = () => {
+    try {
+      const agents = ctx.get('agents')
+      for (const agent of agents?.list?.() ?? []) {
+        if (!agent?.ctx) continue
+        agentCtx.set(agent.id, agent.ctx)
+        if (active.has(agent.id)) attach(agent.id)
+      }
+    } catch (error) {
+      void log({ kind: 'rehydrate-error', message: String(error?.message ?? error) })
+    }
+  }
+
+  const applyAction = async (id, action) => {
+    await ensure()
+    if (id === '') return { mode: 'unknown', gate: 'soft', note: '拿不到当前会话 id。' }
+    warned.delete(id)
+    if (action === 'on' || action === 'hard' || action === 'soft') {
+      active.add(id)
+      detachOff(id)
+      attach(id)
+      if (action === 'hard') hard.add(id)
+      if (action === 'soft') hard.delete(id)
+      await save()
+      void log({ kind: 'mode', id, mode: 'on', gate: hard.has(id) ? 'hard' : 'soft' })
+    } else if (action === 'off') {
+      active.delete(id)
+      hard.delete(id)
+      detach(id)
+      attachOff(id)
+      disarmGate(id)
+      held.delete(id)
+      await save()
+      void log({ kind: 'mode', id, mode: 'off', gate: 'soft' })
+    }
+    const on = active.has(id)
+    const strict = opts.hardGate || hard.has(id)
+    return {
+      mode: on ? 'on' : 'off',
+      gate: strict ? 'hard' : 'soft',
+      note: on
+        ? strict
+          ? '硬闸门：第一次会先提醒你写尝试，同样没写尝试的消息再发一次就整步吞掉、不回复。'
+          : '提问时先写一句「尝试：…」，否则只会收到一句让你补尝试的提示。'
+        : '练习模式已关，并插入一条纠正提示覆盖之前的导师约定。若它仍然端着导师架子，开个新会话。',
+    }
+  }
+
+  const tutorTool = {
+    name: 'tutor_mode',
+    description:
+      '开关当前会话的练习模式并选择闸门强度。开启后助手按导师协议工作：不给完整解答，先要你的尝试，一次只给一级提示。soft 会回一句“先写你的尝试”；hard 第一次提醒，同样没写尝试的消息再发一次就整步吞掉、不回复。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['on', 'off', 'status', 'hard', 'soft'],
+          description: 'on 开启（沿用当前强度），off 关闭，status 查看，hard 改用先提醒后静默，soft 改用只提醒。',
+        },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: {
+          mode: { type: 'string' },
+          gate: { type: 'string' },
+          session: { type: 'string' },
+          note: { type: 'string' },
+        },
+        additionalProperties: false,
+      },
+      render: (args, value) => [{ type: 'text', text: `练习模式：${value.mode}（闸门：${value.gate}）\n${value.note}` }],
+    },
+    async execute(args, exec) {
+      const id = String(exec?.agent?.id ?? '')
+      return { ...(await applyAction(id, String(args?.action ?? 'status'))), session: id }
+    },
+  }
+
+  const checkTool = {
+    name: 'tutor_check',
+    description:
+      '校验学生某一步是否正确。只返回 verdict 与定位词，不返回解答、答案或下一步。题目与这一步都要给全。',
+    parameters: {
+      type: 'object',
+      properties: {
+        problem: { type: 'string', description: '题目原文，含已知条件。' },
+        step: { type: 'string', description: '学生这一步的做法或结果，一句话即可。' },
+      },
+      required: ['problem', 'step'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        properties: { verdict: { type: 'string' }, focus: { type: 'string' }, note: { type: 'string' } },
+        additionalProperties: false,
+      },
+      render: (args, value) => [{ type: 'text', text: `${value.verdict}｜${value.focus}` }],
+    },
+    async execute(args, exec) {
+      const llm = ctx.get('llm')
+      const model = ctx.get('agentDefaultModel')
+      if (!llm || !model) return { verdict: 'unavailable', focus: '缺少 llm 服务', note: '' }
+      const selection = model.currentSelection()
+      let raw = ''
+      try {
+        const stream = llm.stream({
+          provider: selection.provider,
+          model: selection.model,
+          system: VERIFIER,
+          messages: [
+            {
+              role: 'user',
+              content: [
+                {
+                  type: 'text',
+                  text: `题目：${String(args?.problem ?? '')}\n学生这一步：${String(args?.step ?? '')}`,
+                },
+              ],
+            },
+          ],
+          maxTokens: 1024,
+          temperature: 0,
+          signal: exec?.signal,
+        })
+        for await (const chunk of stream) {
+          if (chunk?.type === 'text-delta') raw += chunk.text
+          if (chunk?.type === 'finish') break
+        }
+      } catch (error) {
+        return { verdict: 'error', focus: String(error?.message ?? error).slice(0, 60), note: '' }
+      }
+      const result = parseVerdict(raw)
+      void log({ kind: 'check', verdict: result.verdict, chars: raw.length })
+      return result
+    },
+  }
+
+  const disposers = [
+    ctx.on('agent/created', ({ agent }) => {
+      agentCtx.set(agent.id, agent.ctx)
+      if (active.has(agent.id)) attach(agent.id)
+    }),
+    ctx.on('agent/disposed', ({ agent }) => {
+      detach(agent.id)
+      detachOff(agent.id)
+      disarmGate(agent.id)
+      agentCtx.delete(agent.id)
+      held.delete(agent.id)
+      warned.delete(agent.id)
+    }),
+    ctx.on('agent/pre-step', async (payload, next) => {
+      const id = payload?.agent?.id
+      if (!id) return next()
+      const incoming = payload.messages ?? []
+      if (incoming.length > 0) disarmGate(id)
+      const pending = held.get(id)
+      held.delete(id)
+      if (!pending && incoming.length === 0) return next()
+      const seen = new Set(incoming.map((message) => message?.id).filter(Boolean))
+      const messages = pending ? [...pending.filter((message) => !seen.has(message?.id)), ...incoming] : incoming
+      if (!active.has(id)) return pending ? { kind: 'enter', messages } : next()
+      const text = readText(messages[messages.length - 1]).trim()
+      const bare =
+        text.length > 0 &&
+        text.length < opts.bareThreshold &&
+        !MARK.test(text) &&
+        !CONTROL.test(text) &&
+        !UTILITY.test(text) &&
+        !HINT.test(text) &&
+        !REVIEW.test(text)
+      if (!bare) {
+        warned.delete(id)
+        return pending ? { kind: 'enter', messages } : next()
+      }
+      const strict = opts.hardGate || hard.has(id)
+      if (strict && warned.has(id)) {
+        held.set(id, messages)
+        void log({ kind: 'gate', id, mode: 'reject', chars: text.length, head: text.slice(0, 60) })
+        return { kind: 'reject' }
+      }
+      if (strict) warned.add(id)
+      armGate(id, strict ? HARD_WARN : GATE_NOTICE)
+      void log({ kind: 'gate', id, mode: strict ? 'warn' : 'notice', chars: text.length, head: text.slice(0, 60) })
+      return pending ? { kind: 'enter', messages } : next()
+    }),
+    ctx.tools.register(tutorTool),
+    ctx.tools.register(checkTool),
+    (() => {
+      try {
+        return ctx.commands.register({
+          name: 'tutor',
+          description: '开关练习模式并选择闸门强度（on / off / status / hard / soft）',
+          input: { hint: 'on | off | status | hard | soft' },
+          async handler({ agent, rawInput }) {
+            const raw = String(rawInput ?? '').trim().toLowerCase()
+            const allowed = ['on', 'off', 'status', 'hard', 'soft']
+            if (raw !== '' && !allowed.includes(raw)) {
+              return { kind: 'error', text: `未知参数「${raw}」。用法：/tutor on|off|status|hard|soft` }
+            }
+            const result = await applyAction(String(agent?.id ?? ''), raw === '' ? 'status' : raw)
+            return { kind: 'success', text: `练习模式：${result.mode}（闸门：${result.gate}）\n${result.note}` }
+          },
+        })
+      } catch (error) {
+        void log({ kind: 'command-error', message: String(error?.message ?? error) })
+        return () => {}
+      }
+    })(),
+  ]
+
+  void ensure().then(rehydrate)
+  void log({ kind: 'boot', hardGate: opts.hardGate, bareThreshold: opts.bareThreshold, hasCommands: Boolean(ctx.commands) })
+
+  return () => {
+    for (const dispose of disposers) {
+      try {
+        dispose()
+      } catch {}
+    }
+    for (const id of [...sections.keys()]) detach(id)
+    for (const id of [...offSections.keys()]) detachOff(id)
+    for (const id of [...gated.keys()]) disarmGate(id)
+  }
+}

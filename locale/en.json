@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Thinking guard",
+    "description": "Tutor mode that withholds answers: it asks for your attempt first, gives one hint at a time, and checks a step without revealing the solution.",
+    "detail": "docs/DETAIL.md"
+  }
+}
