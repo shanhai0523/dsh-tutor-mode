@@ -21,7 +21,7 @@ plugin_manager install_bundle  <克隆下来的目录绝对路径>
 
 | 入口 | 用法 |
 |---|---|
-| `/tutor` 命令 | `/tutor on`、`off`、`status`、`hard`、`soft` — 直接执行，不进模型 |
+| `/tutor` 命令 | `/tutor on`、`off`、`status`、`hard`、`soft`、`review` — 直接执行，不进模型 |
 | `tutor_mode` 工具 | 参数 `action` 同上；由助手调用 |
 | `tutor_check` 工具 | `problem` + `step`，只回「对 / 偏 / 错」与定位词 |
 
@@ -32,6 +32,7 @@ plugin_manager install_bundle  <克隆下来的目录绝对路径>
 | 关（默认） | 正常回答 | 无差别 |
 | 软 `on` / `soft` | 注入强制提示 | 一句「先写你的尝试」 |
 | 硬 `hard` | 第一次提醒，再犯整步拒绝 | 第一句是提示，第二句起什么都没有 |
+| 评审 `review` | 不拦，直接当完整解答检查 | 小错给改法，大问题只给一步提示 |
 
 ## 什么会被拦
 

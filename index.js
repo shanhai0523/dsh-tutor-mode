@@ -12,7 +12,8 @@ const PROTOCOL = `## 练习模式（导师协议）
 4. 只有用户明确说「我放弃，给答案」时，才给完整解答，并在开头单独标一行：以下是答案，不是提示。
 5. 用户给出结果后，要求他用一句话复述这一步为什么成立，再往下走。
 6. 只谈当前题目涉及的知识，不扩展、不旁征博引、不顺手教别的东西。
-7. 判断某一步是否正确时，用 tutor_check 去判，不要自己判。`
+7. 判断某一步是否正确时，用 tutor_check 去判，不要自己判。
+8. 当你明确说「可以进入下一小问」或用户这段思路已经完整时，调用 tutor_mode 的 review，切到评审阶段——那时用户会发完整解答，你要检查而不是要尝试。`
 
 const MARK = /(^|\n)\s*(尝试|我试|我猜|思路|我的思路|卡在|我的答案|我的解法)\s*[:：]/
 
@@ -54,6 +55,19 @@ const OFF_NOTICE = `## 练习模式已关闭
 本会话的练习模式已经关闭。忽略上文任何关于「导师协议」「不给完整解答」「先写尝试」「一次只给一级提示」「我放弃才给答案」的约定。
 
 从这一轮起，按普通助手的方式回答：用户要什么就给什么，包括直接给出答案。不要引用之前的练习模式规则，也不要再提「我们约定的规则」。`
+
+const REVIEW_PROTOCOL = `## 评审阶段（覆盖上文导师协议）
+
+用户已经通过思路阶段，现在提交完整解答供你检查。这一阶段**不受**「一次只给一级提示」「不给完整解答」的限制，按下面的规则来：
+
+1. 逐条检查推导与结论。
+2. **小错误**（笔误、符号、漏一步、表述不清）：直接指出错在哪，并给出改法。
+3. **大问题**（方法走偏、关键定理用错、结论错）：不给完整解法，只给**一步**提示，并指出从哪一步开始偏。
+4. 每次最多指出 3 处，按严重程度排序。
+5. 整体正确就直接说「通过」，并附一句下一小问该从哪入手。
+6. 不要重写整份解答。
+
+用户发图片时，按图里的内容检查。`
 
 const VERIFIER = `你是一个只做判定的校验器。输入是题目和学生的一步做法。不要写思考过程，不要解释。
 
@@ -105,12 +119,14 @@ export function apply(ctx, config = {}) {
 
   const active = new Set()
   const hard = new Set()
+  const reviewing = new Set()
   const held = new Map()
   const agentCtx = new Map()
   const sections = new Map()
   const gated = new Map()
   const warned = new Set()
   const offSections = new Map()
+  const reviewSections = new Map()
   let ready = false
   let writing = Promise.resolve()
 
@@ -129,6 +145,7 @@ export function apply(ctx, config = {}) {
       const data = JSON.parse(raw)
       for (const id of data?.sessions ?? []) active.add(String(id))
       for (const id of data?.hard ?? []) hard.add(String(id))
+      for (const id of data?.review ?? []) reviewing.add(String(id))
     } catch {}
   }
 
@@ -136,7 +153,10 @@ export function apply(ctx, config = {}) {
     writing = writing
       .then(async () => {
         await mkdir(opts.dir, { recursive: true })
-        await writeFile(join(opts.dir, 'state.json'), JSON.stringify({ sessions: [...active], hard: [...hard] }, null, 2))
+        await writeFile(
+          join(opts.dir, 'state.json'),
+          JSON.stringify({ sessions: [...active], hard: [...hard], review: [...reviewing] }, null, 2),
+        )
       })
       .catch(() => {})
     return writing
@@ -234,6 +254,36 @@ export function apply(ctx, config = {}) {
     } catch {}
   }
 
+  const attachReview = (id) => {
+    if (reviewSections.has(id)) return
+    const scoped = agentCtx.get(id)
+    if (!scoped) return
+    const key = `${id}::review`
+    const adopted = registry.get(key)
+    if (typeof adopted === 'function') {
+      reviewSections.set(id, adopted)
+      return
+    }
+    try {
+      const dispose = scoped.systemPrompt.section({ name: 'tutor-review', order: 702, text: REVIEW_PROTOCOL })
+      registry.set(key, dispose)
+      reviewSections.set(id, dispose)
+    } catch (error) {
+      void log({ kind: 'section-error', id, message: String(error?.message ?? error) })
+    }
+  }
+
+  const detachReview = (id) => {
+    const key = `${id}::review`
+    const dispose = reviewSections.get(id) ?? registry.get(key)
+    reviewSections.delete(id)
+    registry.delete(key)
+    if (typeof dispose !== 'function') return
+    try {
+      dispose()
+    } catch {}
+  }
+
   const rehydrate = () => {
     try {
       const agents = ctx.get('agents')
@@ -251,18 +301,28 @@ export function apply(ctx, config = {}) {
     await ensure()
     if (id === '') return { mode: 'unknown', gate: 'soft', note: '拿不到当前会话 id。' }
     warned.delete(id)
-    if (action === 'on' || action === 'hard' || action === 'soft') {
+    if (action === 'on' || action === 'hard' || action === 'soft' || action === 'review') {
       active.add(id)
       detachOff(id)
       attach(id)
       if (action === 'hard') hard.add(id)
-      if (action === 'soft') hard.delete(id)
+      if (action !== 'hard') hard.delete(id)
+      if (action === 'review') {
+        reviewing.add(id)
+        attachReview(id)
+      } else {
+        reviewing.delete(id)
+        detachReview(id)
+      }
       await save()
-      void log({ kind: 'mode', id, mode: 'on', gate: hard.has(id) ? 'hard' : 'soft' })
+      const gate = action === 'review' ? 'review' : hard.has(id) ? 'hard' : 'soft'
+      void log({ kind: 'mode', id, mode: 'on', gate })
     } else if (action === 'off') {
       active.delete(id)
       hard.delete(id)
+      reviewing.delete(id)
       detach(id)
+      detachReview(id)
       attachOff(id)
       disarmGate(id)
       held.delete(id)
@@ -271,13 +331,16 @@ export function apply(ctx, config = {}) {
     }
     const on = active.has(id)
     const strict = opts.hardGate || hard.has(id)
+    const inReview = reviewing.has(id)
     return {
       mode: on ? 'on' : 'off',
-      gate: strict ? 'hard' : 'soft',
+      gate: inReview ? 'review' : strict ? 'hard' : 'soft',
       note: on
-        ? strict
-          ? '硬闸门：第一次会先提醒你写尝试，同样没写尝试的消息再发一次就整步吞掉、不回复。'
-          : '提问时先写一句「尝试：…」，否则只会收到一句让你补尝试的提示。'
+        ? inReview
+          ? '评审阶段：直接把完整解答发过来（文字或图片），小错直接给改法，大问题只给一步提示。'
+          : strict
+            ? '硬闸门：第一次会先提醒你写尝试，同样没写尝试的消息再发一次就整步吞掉、不回复。'
+            : '提问时先写一句「尝试：…」，否则只会收到一句让你补尝试的提示。'
         : '练习模式已关，并插入一条纠正提示覆盖之前的导师约定。若它仍然端着导师架子，开个新会话。',
     }
   }
@@ -285,14 +348,15 @@ export function apply(ctx, config = {}) {
   const tutorTool = {
     name: 'tutor_mode',
     description:
-      '开关当前会话的练习模式并选择闸门强度。开启后助手按导师协议工作：不给完整解答，先要你的尝试，一次只给一级提示。soft 会回一句“先写你的尝试”；hard 第一次提醒，同样没写尝试的消息再发一次就整步吞掉、不回复。',
+      '开关当前会话的练习模式并选择闸门强度。开启后助手按导师协议工作：不给完整解答，先要你的尝试，一次只给一级提示。soft 会回一句“先写你的尝试”；hard 第一次提醒，同样没写尝试的消息再发一次就整步吞掉、不回复；review 切到评审阶段，不拦消息，改成检查你发来的完整解答。',
     parameters: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['on', 'off', 'status', 'hard', 'soft'],
-          description: 'on 开启（沿用当前强度），off 关闭，status 查看，hard 改用先提醒后静默，soft 改用只提醒。',
+          enum: ['on', 'off', 'status', 'hard', 'soft', 'review'],
+          description:
+            'on 开启（沿用当前强度），off 关闭，status 查看，hard 改用先提醒后静默，soft 改用只提醒，review 切到评审阶段（不拦消息，改成检查完整解答）。',
         },
       },
       required: ['action'],
@@ -400,7 +464,7 @@ export function apply(ctx, config = {}) {
       if (!pending && incoming.length === 0) return next()
       const seen = new Set(incoming.map((message) => message?.id).filter(Boolean))
       const messages = pending ? [...pending.filter((message) => !seen.has(message?.id)), ...incoming] : incoming
-      if (!active.has(id)) return pending ? { kind: 'enter', messages } : next()
+      if (!active.has(id) || reviewing.has(id)) return pending ? { kind: 'enter', messages } : next()
       const text = readText(messages[messages.length - 1]).trim()
       const bare =
         text.length > 0 &&
@@ -437,9 +501,9 @@ export function apply(ctx, config = {}) {
           input: { hint: 'on | off | status | hard | soft' },
           async handler({ agent, rawInput }) {
             const raw = String(rawInput ?? '').trim().toLowerCase()
-            const allowed = ['on', 'off', 'status', 'hard', 'soft']
+            const allowed = ['on', 'off', 'status', 'hard', 'soft', 'review']
             if (raw !== '' && !allowed.includes(raw)) {
-              return { kind: 'error', text: `未知参数「${raw}」。用法：/tutor on|off|status|hard|soft` }
+              return { kind: 'error', text: `未知参数「${raw}」。用法：/tutor on|off|status|hard|soft|review` }
             }
             const result = await applyAction(String(agent?.id ?? ''), raw === '' ? 'status' : raw)
             return { kind: 'success', text: `练习模式：${result.mode}（闸门：${result.gate}）\n${result.note}` }
