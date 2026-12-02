@@ -24,6 +24,10 @@ const HINT = /(提示|下一步|卡住|卡了|不会|没思路|从哪开始|怎�
 
 const REVIEW = /(有没有缺漏|有没有问题|有没有漏|缺漏|遗漏|检查|复核|对不对|对吗|帮我看看|看一下我|审一下)/
 
+const ATTEMPT = /尝试/
+
+const SUBSTANCE = /(因为|所以|应该是|答案是|我觉得|我算|推导|复杂度|代入|遍历|节点|等于|→|O\(|Θ\()/
+
 const REGISTRY_SLOT = '__dshTutorSectionRegistry'
 const registry = globalThis[REGISTRY_SLOT] instanceof Map ? globalThis[REGISTRY_SLOT] : new Map()
 globalThis[REGISTRY_SLOT] = registry
@@ -405,7 +409,9 @@ export function apply(ctx, config = {}) {
         !CONTROL.test(text) &&
         !UTILITY.test(text) &&
         !HINT.test(text) &&
-        !REVIEW.test(text)
+        !REVIEW.test(text) &&
+        !ATTEMPT.test(text) &&
+        !SUBSTANCE.test(text)
       if (!bare) {
         warned.delete(id)
         return pending ? { kind: 'enter', messages } : next()
