@@ -1,6 +1,6 @@
 {
   "name": "dsh-tutor-mode",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Tutor mode for DeepSeek Harness: withholds answers, asks for an attempt first, gives one hint at a time, and checks a step without revealing the solution.",
   "license": "MIT",
   "type": "module",
@@ -9,7 +9,7 @@
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
-  "files": ["index.js", "cordis.patch.yml", "locale/*.json", "docs", "icon.svg", "README.md", "LICENSE"],
+  "files": ["index.js", "cordis.patch.yml", "locale/*.json", "docs", "icon.svg", "README.md", "LICENSE", "CHANGELOG.md"],
   "keywords": ["dsh", "dsh-plugin", "tutor", "learning", "critical-thinking"],
   "repository": {
     "type": "git",
