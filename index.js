@@ -471,6 +471,11 @@ export function apply(ctx, config = {}) {
       }
       const result = parseVerdict(raw)
       void log({ kind: 'check', verdict: result.verdict, chars: raw.length })
+      const agentId = String(exec?.agent?.id ?? '')
+      if (result.verdict === 'ok' && reviewing.has(agentId) && typeof exec.concludeTurn === 'function') {
+        exec.concludeTurn()
+        void log({ kind: 'conclude', id: agentId })
+      }
       return result
     },
   }
