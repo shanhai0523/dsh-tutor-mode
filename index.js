@@ -174,10 +174,12 @@ export function apply(ctx, config = {}) {
     const scoped = agentCtx.get(id)
     if (!scoped) return
     const key = `${id}::protocol`
-    const adopted = registry.get(key)
-    if (typeof adopted === 'function') {
-      sections.set(id, adopted)
-      return
+    const stale = registry.get(key)
+    if (typeof stale === 'function') {
+      try {
+        stale()
+      } catch {}
+      registry.delete(key)
     }
     try {
       const dispose = scoped.systemPrompt.section({ name: 'tutor-protocol', order: 700, text: PROTOCOL })
@@ -236,10 +238,12 @@ export function apply(ctx, config = {}) {
     const scoped = agentCtx.get(id)
     if (!scoped) return
     const key = `${id}::off`
-    const adopted = registry.get(key)
-    if (typeof adopted === 'function') {
-      offSections.set(id, adopted)
-      return
+    const stale = registry.get(key)
+    if (typeof stale === 'function') {
+      try {
+        stale()
+      } catch {}
+      registry.delete(key)
     }
     try {
       const dispose = scoped.systemPrompt.section({ name: 'tutor-off', order: 701, text: OFF_NOTICE })
@@ -266,10 +270,12 @@ export function apply(ctx, config = {}) {
     const scoped = agentCtx.get(id)
     if (!scoped) return
     const key = `${id}::review`
-    const adopted = registry.get(key)
-    if (typeof adopted === 'function') {
-      reviewSections.set(id, adopted)
-      return
+    const stale = registry.get(key)
+    if (typeof stale === 'function') {
+      try {
+        stale()
+      } catch {}
+      registry.delete(key)
     }
     try {
       const dispose = scoped.systemPrompt.section({ name: 'tutor-review', order: 702, text: REVIEW_PROTOCOL })
@@ -297,7 +303,10 @@ export function apply(ctx, config = {}) {
       for (const agent of agents?.list?.() ?? []) {
         if (!agent?.ctx) continue
         agentCtx.set(agent.id, agent.ctx)
-        if (active.has(agent.id)) attach(agent.id)
+        if (active.has(agent.id)) {
+          attach(agent.id)
+          if (reviewing.has(agent.id)) attachReview(agent.id)
+        }
       }
     } catch (error) {
       void log({ kind: 'rehydrate-error', message: String(error?.message ?? error) })
