@@ -414,33 +414,51 @@ export function apply(ctx, config = {}) {
       const model = ctx.get('agentDefaultModel')
       if (!llm || !model) return { verdict: 'unavailable', focus: '缺少 llm 服务', note: '' }
       const selection = model.currentSelection()
+      const problem = String(args?.problem ?? '')
+      const step = String(args?.step ?? '')
       let raw = ''
-      try {
-        const stream = llm.stream({
-          provider: selection.provider,
-          model: selection.model,
-          system: VERIFIER,
-          messages: [
-            {
-              role: 'user',
-              content: [
-                {
-                  type: 'text',
-                  text: `题目：${String(args?.problem ?? '')}\n学生这一步：${String(args?.step ?? '')}`,
-                },
-              ],
-            },
-          ],
-          maxTokens: 1024,
-          temperature: 0,
-          signal: exec?.signal,
-        })
-        for await (const chunk of stream) {
-          if (chunk?.type === 'text-delta') raw += chunk.text
-          if (chunk?.type === 'finish') break
+      let reason = 'empty'
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        raw = ''
+        reason = 'empty'
+        try {
+          const stream = llm.stream({
+            provider: selection.provider,
+            model: selection.model,
+            system: VERIFIER,
+            messages: [
+              {
+                role: 'user',
+                content: [{ type: 'text', text: `题目：${problem}\n学生这一步：${step}` }],
+              },
+            ],
+            maxTokens: 2048,
+            temperature: 0,
+            signal: exec?.signal,
+          })
+          for await (const chunk of stream) {
+            if (chunk?.type === 'text-delta') raw += chunk.text
+            if (chunk?.type === 'finish') {
+              reason = chunk.reason?.kind ?? 'empty'
+              break
+            }
+          }
+        } catch (error) {
+          return { verdict: 'error', focus: String(error?.message ?? error).slice(0, 60), note: '' }
         }
-      } catch (error) {
-        return { verdict: 'error', focus: String(error?.message ?? error).slice(0, 60), note: '' }
+        if (raw.trim() !== '') break
+        void log({ kind: 'check-empty', attempt, reason })
+      }
+      if (raw.trim() === '') {
+        const focus =
+          reason === 'max-tokens'
+            ? '推理耗尽了输出预算'
+            : reason === 'error'
+              ? '供应商返回错误'
+              : reason === 'aborted'
+                ? '调用被取消'
+                : '空输出'
+        return { verdict: 'unknown', focus, note: '' }
       }
       const result = parseVerdict(raw)
       void log({ kind: 'check', verdict: result.verdict, chars: raw.length })
