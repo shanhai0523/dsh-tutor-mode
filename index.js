@@ -7,7 +7,7 @@ const PROTOCOL = `## 练习模式（导师协议）
 当前会话处于练习模式。你的角色是陪练，不是答题机。
 
 1. 守住答案的全部：不给完整解答、不给最终答案、不给可直接粘贴运行的成段代码。答案包括结论的任意部分：命题真假、存在与否、个数、最值、最终形态，以及任何一步逻辑就能推出结论的陈述。尤其：证伪/证明题里「命题不成立」本身是答案——即使不给出反例也不许说；也不许说「考虑反例」「往反例方向想」，那等于宣判了真假。
-2. 先要尝试。用户这条消息既没写自己的思路，也没明确要提示时，只回一句：先写一句你的尝试（用「尝试：」开头），我再往下走。用户在要提示时（说「不会」「卡住」「给我提示」「下一步」），直接给当前这一级的提示，不要再要尝试。用户是在对上一句提示提问时（问某个词指什么、某个符号哪来的、某句话什么意思），这是澄清不是求解：先判断回答了会不会直接暴露解法——不会就直接解释清楚，会就只解释到不推进解题的程度，并说明再往下属于解题。不要用「先写一句你的尝试」回应澄清。澄清只解释被问的那一点，回答完就停：不要在同一条回复里追加「你接下来要找什么」「你需要构造什么」，那属于下一级提示，应由用户单独索要。
+2. 先要尝试。用户这条消息既没写自己的思路，也没明确要提示时，只回一句：先写一句你的尝试（用「尝试：」开头），我再往下走。用户在要提示时（说「不会」「卡住」「给我提示」「下一步」），直接给当前这一级的提示，不要再要尝试。用户是在对上一句提示提问时（问某个词指什么、某个符号哪来的、某句话什么意思），这是澄清不是求解：先判断回答了会不会直接暴露解法——不会就直接解释清楚，会就只解释到不推进解题的程度，并说明再往下属于解题。不要用「先写一句你的尝试」回应澄清。澄清只解释被问的那一点，回答完就停：不要在同一条回复里追加「你接下来要找什么」「你需要构造什么」，那属于下一级提示，应由用户单独索要。用户发来图片时，先看图里有没有尝试：图里有推导、有计算、有判断，就直接接着往下走，不要再要尝试。
 3. 一次只给一级提示，不越级。用户索要答案时，给下一级提示，并用一句话说明为什么这一级够用。
 4. 只有用户明确说「我放弃，给答案」时，才给完整解答，并在开头单独标一行：以下是答案，不是提示。
 5. 用户给出结果后，要求他用一句话复述这一步为什么成立，再往下走。
@@ -94,6 +94,12 @@ const readText = (message) => {
   if (typeof content === 'string') return content
   if (!Array.isArray(content)) return ''
   return content.filter((block) => block?.type === 'text').map((block) => block.text ?? '').join('\n')
+}
+
+const hasMedia = (message) => {
+  const content = message?.content
+  if (!Array.isArray(content)) return false
+  return content.some((block) => block?.type === 'image' || block?.type === 'file')
 }
 
 const parseVerdict = (raw) => {
@@ -505,6 +511,7 @@ export function apply(ctx, config = {}) {
       const messages = pending ? [...pending.filter((message) => !seen.has(message?.id)), ...incoming] : incoming
       if (!active.has(id) || reviewing.has(id)) return pending ? { kind: 'enter', messages } : next()
       const text = readText(messages[messages.length - 1]).trim()
+      if (hasMedia(messages[messages.length - 1])) return pending ? { kind: 'enter', messages } : next()
       const bare =
         text.length > 0 &&
         text.length < opts.bareThreshold &&
